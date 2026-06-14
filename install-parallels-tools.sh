@@ -1,128 +1,143 @@
 #!/usr/bin/env bash
 #
-# install-parallels-tools.sh
-# ---------------------------
-# A modern, self-contained replacement for the Miriup/parallels-overlay
-# scripts, adapted for current Gentoo (no /usr/portage paths) and for
-# Apple Silicon (aarch64) guests.
+# install-parallels-tools.sh  (verbose edition)
+# ---------------------------------------------
+# Modern, self-contained replacement for the Miriup/parallels-overlay scripts,
+# for current Gentoo (no /usr/portage) and Apple Silicon (aarch64) guests.
 #
-# It does NOT use the dead x86 overlay. Instead it mounts the Parallels
-# Tools CD that Parallels itself attaches, and runs Parallels' own
-# official ARM installer, with clear checkpoints so you see exactly
-# where things succeed or fail.
+# It drives Parallels' OWN official installer from the Tools CD, with loud,
+# streamed output and per-phase timing so you can always see what it is doing.
 #
 # Run as root.
 #
-set -u  # treat unset vars as errors; we deliberately do NOT use -e so we
-        # can print friendly messages on failure instead of dying silently.
+set -u
 
-# ---- pretty output helpers --------------------------------------------------
-c_red=$'\e[31m'; c_grn=$'\e[32m'; c_yel=$'\e[33m'; c_blu=$'\e[34m'; c_rst=$'\e[0m'
-info()  { echo "${c_blu}::${c_rst} $*"; }
-ok()    { echo "${c_grn}OK:${c_rst} $*"; }
-warn()  { echo "${c_yel}WARN:${c_rst} $*"; }
-err()   { echo "${c_red}ERROR:${c_rst} $*" 1>&2; }
+# ---- verbosity controls -----------------------------------------------------
+# VERBOSE=1 (default): stream everything.
+# VERBOSE=0: quieter, but still prints phase markers.
+VERBOSE="${VERBOSE:-1}"
+
+c_red=$'\e[31m'; c_grn=$'\e[32m'; c_yel=$'\e[33m'; c_blu=$'\e[34m'; c_dim=$'\e[2m'; c_rst=$'\e[0m'
+ts()    { date '+%H:%M:%S'; }
+info()  { echo "${c_blu}[$(ts)] ::${c_rst} $*"; }
+ok()    { echo "${c_grn}[$(ts)] OK:${c_rst} $*"; }
+warn()  { echo "${c_yel}[$(ts)] WARN:${c_rst} $*"; }
+err()   { echo "${c_red}[$(ts)] ERROR:${c_rst} $*" 1>&2; }
 die()   { err "$*"; exit 1; }
+step()  { echo; echo "${c_blu}==== $* ====${c_rst}"; }
 
-# ---- 0. sanity checks -------------------------------------------------------
-[ "$(id -u)" -eq 0 ] || die "Run this as root (e.g. with sudo or as root)."
+# run a command, echoing it first, streaming its output, and timing it.
+run() {
+    echo "${c_dim}[$(ts)] \$ $*${c_rst}"
+    local start end
+    start=$(date +%s)
+    if [ "${VERBOSE}" = "1" ]; then
+        "$@"
+    else
+        "$@" >/dev/null 2>&1
+    fi
+    local rc=$?
+    end=$(date +%s)
+    echo "${c_dim}[$(ts)] (exit ${rc}, $((end-start))s)${c_rst}"
+    return ${rc}
+}
 
-ARCH="$(uname -m)"
-KVER="$(uname -r)"
-info "Detected architecture: ${ARCH}"
-info "Detected running kernel: ${KVER}"
+trap 'err "Interrupted by user (Ctrl-C). Nothing left half-mounted should harm you, but re-run cleanly."; exit 130' INT
 
+# ---- 0. sanity --------------------------------------------------------------
+step "0. Environment checks"
+[ "$(id -u)" -eq 0 ] || die "Run this as root."
+ARCH="$(uname -m)";  info "Architecture : ${ARCH}"
+KVER="$(uname -r)";  info "Running kernel: ${KVER}"
+info "nproc        : $(nproc 2>/dev/null || echo '?') CPU(s) available for building"
 if [ "${ARCH}" = "aarch64" ]; then
-    warn "You are on ARM (Apple Silicon). Parallels ARM tools are proprietary"
-    warn "and may fail to build kernel modules against very new kernels."
-    warn "If the module build fails, that is a Parallels-vs-kernel issue, not"
-    warn "this script. See troubleshoot-parallels.sh afterwards."
+    warn "ARM (Apple Silicon): Parallels modules may not build against very new kernels."
+    warn "If module compilation fails, that is a Parallels-vs-kernel issue -> run troubleshoot-parallels.sh"
 fi
 
-# ---- 1. locate kernel sources (needed to build modules) ---------------------
-# The Parallels installer compiles kernel modules, so it needs configured
-# kernel sources matching the running kernel.
+# ---- 1. kernel sources ------------------------------------------------------
+step "1. Kernel sources"
 KSRC="/usr/src/linux"
 if [ ! -d "${KSRC}" ]; then
     err "No kernel sources at ${KSRC}."
-    err "On a *-dist-bin (distribution kernel) install you likely need the"
-    err "matching sources. Install them, e.g.:"
+    err "Install matching sources, e.g.:"
     err "    emerge --ask sys-kernel/gentoo-sources"
-    err "    eselect kernel list   # then: eselect kernel set <N>"
-    err "and make sure /usr/src/linux/.config exists and matches ${KVER}."
-    die "Cannot continue without kernel sources."
+    err "    eselect kernel list   &&   eselect kernel set <N>"
+    die "Cannot build modules without kernel sources."
 fi
+ok "Found kernel sources: ${KSRC} -> $(readlink -f "${KSRC}")"
+
 if [ ! -f "${KSRC}/.config" ]; then
-    warn "${KSRC}/.config is missing. Trying to recover it from /proc..."
+    warn "${KSRC}/.config missing; trying /proc/config.gz ..."
     if [ -f /proc/config.gz ]; then
-        zcat /proc/config.gz > "${KSRC}/.config" && ok "Recovered .config from /proc/config.gz"
+        run sh -c "zcat /proc/config.gz > '${KSRC}/.config'" && ok "Recovered .config" || die "Could not recover .config"
     else
-        die "No ${KSRC}/.config and no /proc/config.gz. Configure your kernel sources first."
+        die "No .config and no /proc/config.gz. Configure kernel sources first."
     fi
+else
+    ok ".config present"
 fi
-# Prepare the source tree so external modules can build against it.
-info "Preparing kernel source tree (modules_prepare)..."
-make -C "${KSRC}" modules_prepare >/dev/null 2>&1 \
-    && ok "Kernel source tree prepared." \
-    || warn "modules_prepare returned non-zero; continuing, but module build may fail."
 
-# ---- 2. find / mount the Parallels Tools CD ---------------------------------
-MNT="/mnt/cdrom"
-mkdir -p "${MNT}"
+# modules_prepare: show progress, time it, and warn that first run is the slow one.
+step "1b. Preparing kernel source tree (modules_prepare)"
+info "First run builds host tools + generated headers; this can take a few minutes."
+info "You will see compiler lines stream below. Silence with NO new lines for"
+info "more than ~2-3 minutes would be the only real 'stuck' signal."
+JOBS="$(nproc 2>/dev/null || echo 1)"
+info "Using -j${JOBS}."
+# Stream live; do NOT swallow output. Use stdbuf if available for snappier streaming.
+if command -v stdbuf >/dev/null 2>&1; then
+    run stdbuf -oL -eL make -C "${KSRC}" -j"${JOBS}" modules_prepare
+else
+    run make -C "${KSRC}" -j"${JOBS}" modules_prepare
+fi
+if [ $? -ne 0 ]; then
+    warn "modules_prepare returned non-zero. Module build may still work; continuing."
+else
+    ok "Kernel source tree prepared."
+fi
 
-is_mounted() { mountpoint -q "${MNT}"; }
-
-if ! is_mounted; then
-    info "Parallels Tools CD not mounted at ${MNT}. Attempting to mount..."
+# ---- 2. mount the Tools CD --------------------------------------------------
+step "2. Locate / mount Parallels Tools CD"
+MNT="/mnt/cdrom"; mkdir -p "${MNT}"
+if mountpoint -q "${MNT}"; then
+    ok "Already mounted at ${MNT}"
+else
     DEV=""
     for d in /dev/cdrom /dev/sr0 /dev/sr1; do
         [ -b "$d" ] && { DEV="$d"; break; }
     done
-    if [ -z "${DEV}" ]; then
-        err "No CD device found (/dev/cdrom, /dev/sr0...)."
-        err "In the Parallels menu on the Mac: Actions -> Install Parallels Tools,"
-        err "which attaches the tools ISO as a virtual CD, then re-run this script."
-        die "No Parallels Tools media available."
-    fi
-    mount -o ro "${DEV}" "${MNT}" 2>/dev/null \
-        && ok "Mounted ${DEV} at ${MNT}" \
-        || die "Failed to mount ${DEV}. Try: mount ${DEV} ${MNT}"
-else
-    ok "Parallels Tools CD already mounted at ${MNT}"
+    [ -n "${DEV}" ] || die "No CD device. In Parallels: Actions -> Install Parallels Tools, then re-run."
+    info "Mounting ${DEV} ..."
+    run mount -o ro "${DEV}" "${MNT}" || die "mount failed. Try manually: mount ${DEV} ${MNT}"
+    ok "Mounted ${DEV} at ${MNT}"
 fi
+info "CD contents:"
+run ls -la "${MNT}"
 
-# ---- 3. locate the official Parallels installer -----------------------------
-# Parallels ships an 'install' script at the root of the CD that picks the
-# right arch automatically. We just call it.
+# ---- 3. find Parallels' installer ------------------------------------------
+step "3. Find Parallels installer"
 PRL_INSTALL=""
 for cand in "${MNT}/install" "${MNT}/installer/install"; do
     [ -f "$cand" ] && { PRL_INSTALL="$cand"; break; }
 done
+[ -n "${PRL_INSTALL}" ] || { err "No 'install' script found on CD (listing above)."; die "Unexpected CD layout."; }
+ok "Installer: ${PRL_INSTALL}"
 
-if [ -z "${PRL_INSTALL}" ]; then
-    err "Could not find Parallels' own 'install' script on the CD."
-    err "Contents of ${MNT}:"
-    ls -la "${MNT}" 1>&2
-    die "Unexpected CD layout. Tell the human what the listing above shows."
-fi
-ok "Found Parallels installer: ${PRL_INSTALL}"
-
-# ---- 4. run the official installer ------------------------------------------
-info "Launching Parallels' official installer."
-info "This compiles kernel modules (prl_fs, prl_tg, prl_eth) against ${KVER}."
-info "Watch for any compile errors near the end."
-echo "-----------------------------------------------------------------------"
-"${PRL_INSTALL}" --install
+# ---- 4. run it --------------------------------------------------------------
+step "4. Run Parallels installer (compiles prl_fs / prl_tg / prl_eth)"
+info "Full installer output streams below. Module compilation is the slow part."
+echo "${c_dim}-----------------------------------------------------------------------${c_rst}"
+run "${PRL_INSTALL}" --install
 RC=$?
-echo "-----------------------------------------------------------------------"
+echo "${c_dim}-----------------------------------------------------------------------${c_rst}"
 
+step "Result"
 if [ ${RC} -eq 0 ]; then
     ok "Parallels installer reported success."
-    info "Reboot the VM, then check with: lsmod | grep prl"
+    info "Reboot, then verify:  lsmod | grep prl"
 else
-    err "Parallels installer exited with code ${RC}."
-    err "If it failed during module compilation, run troubleshoot-parallels.sh"
-    err "to apply the common newer-kernel source patch and retry."
+    err "Installer exited ${RC}."
+    err "If it died during module compilation, run:  ./troubleshoot-parallels.sh"
 fi
-
 exit ${RC}
