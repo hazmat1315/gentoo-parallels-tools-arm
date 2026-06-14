@@ -1,143 +1,111 @@
 #!/usr/bin/env bash
 #
-# install-parallels-tools.sh  (verbose edition)
-# ---------------------------------------------
-# Modern, self-contained replacement for the Miriup/parallels-overlay scripts,
-# for current Gentoo (no /usr/portage) and Apple Silicon (aarch64) guests.
+# install-parallels-tools.sh  (Apple Silicon / aarch64, v26+ disc)
+# ----------------------------------------------------------------
+# Bypasses Parallels' own installer (which refuses to run on Gentoo with
+# "none of supported package managers found"). On Apple Silicon the Parallels
+# guest KERNEL modules (prl_fs, prl_tg, prl_eth) are upstream in mainline
+# Linux, so there is NOTHING to compile. This disc ships only userspace:
+#   tools-arm64/bin, tools-arm64/sbin, tools-arm64/lib, plus installer scripts.
 #
-# It drives Parallels' OWN official installer from the Tools CD, with loud,
-# streamed output and per-phase timing so you can always see what it is doing.
+# This script just: verifies the in-kernel modules, copies the userspace
+# binaries into place, installs the prltoolsd OpenRC service, and starts it.
 #
-# Run as root.
+# Verbose + timed. Run as root.
 #
 set -u
-
-# ---- verbosity controls -----------------------------------------------------
-# VERBOSE=1 (default): stream everything.
-# VERBOSE=0: quieter, but still prints phase markers.
 VERBOSE="${VERBOSE:-1}"
-
 c_red=$'\e[31m'; c_grn=$'\e[32m'; c_yel=$'\e[33m'; c_blu=$'\e[34m'; c_dim=$'\e[2m'; c_rst=$'\e[0m'
-ts()    { date '+%H:%M:%S'; }
-info()  { echo "${c_blu}[$(ts)] ::${c_rst} $*"; }
-ok()    { echo "${c_grn}[$(ts)] OK:${c_rst} $*"; }
-warn()  { echo "${c_yel}[$(ts)] WARN:${c_rst} $*"; }
-err()   { echo "${c_red}[$(ts)] ERROR:${c_rst} $*" 1>&2; }
-die()   { err "$*"; exit 1; }
-step()  { echo; echo "${c_blu}==== $* ====${c_rst}"; }
+ts(){ date '+%H:%M:%S'; }
+info(){ echo "${c_blu}[$(ts)] ::${c_rst} $*"; }
+ok(){ echo "${c_grn}[$(ts)] OK:${c_rst} $*"; }
+warn(){ echo "${c_yel}[$(ts)] WARN:${c_rst} $*"; }
+err(){ echo "${c_red}[$(ts)] ERROR:${c_rst} $*" 1>&2; }
+die(){ err "$*"; exit 1; }
+step(){ echo; echo "${c_blu}==== $* ====${c_rst}"; }
+run(){ echo "${c_dim}[$(ts)] \$ $*${c_rst}"; local s e rc; s=$(date +%s)
+       if [ "${VERBOSE}" = "1" ]; then "$@"; else "$@" >/dev/null 2>&1; fi
+       rc=$?; e=$(date +%s); echo "${c_dim}[$(ts)] (exit ${rc}, $((e-s))s)${c_rst}"; return ${rc}; }
 
-# run a command, echoing it first, streaming its output, and timing it.
-run() {
-    echo "${c_dim}[$(ts)] \$ $*${c_rst}"
-    local start end
-    start=$(date +%s)
-    if [ "${VERBOSE}" = "1" ]; then
-        "$@"
-    else
-        "$@" >/dev/null 2>&1
-    fi
-    local rc=$?
-    end=$(date +%s)
-    echo "${c_dim}[$(ts)] (exit ${rc}, $((end-start))s)${c_rst}"
-    return ${rc}
-}
+[ "$(id -u)" -eq 0 ] || die "Run as root."
+MNT="${MNT:-/mnt/cdrom}"
+SRC="${MNT}/tools-arm64"
 
-trap 'err "Interrupted by user (Ctrl-C). Nothing left half-mounted should harm you, but re-run cleanly."; exit 130' INT
+step "0. Verify disc layout"
+[ -d "${SRC}" ] || die "No ${SRC}. Is the Parallels Tools CD mounted at ${MNT}? (expecting an ARM64 disc)"
+ok "Found ${SRC}"
+run ls -la "${SRC}"
 
-# ---- 0. sanity --------------------------------------------------------------
-step "0. Environment checks"
-[ "$(id -u)" -eq 0 ] || die "Run this as root."
-ARCH="$(uname -m)";  info "Architecture : ${ARCH}"
-KVER="$(uname -r)";  info "Running kernel: ${KVER}"
-info "nproc        : $(nproc 2>/dev/null || echo '?') CPU(s) available for building"
-if [ "${ARCH}" = "aarch64" ]; then
-    warn "ARM (Apple Silicon): Parallels modules may not build against very new kernels."
-    warn "If module compilation fails, that is a Parallels-vs-kernel issue -> run troubleshoot-parallels.sh"
-fi
-
-# ---- 1. kernel sources ------------------------------------------------------
-step "1. Kernel sources"
-KSRC="/usr/src/linux"
-if [ ! -d "${KSRC}" ]; then
-    err "No kernel sources at ${KSRC}."
-    err "Install matching sources, e.g.:"
-    err "    emerge --ask sys-kernel/gentoo-sources"
-    err "    eselect kernel list   &&   eselect kernel set <N>"
-    die "Cannot build modules without kernel sources."
-fi
-ok "Found kernel sources: ${KSRC} -> $(readlink -f "${KSRC}")"
-
-if [ ! -f "${KSRC}/.config" ]; then
-    warn "${KSRC}/.config missing; trying /proc/config.gz ..."
-    if [ -f /proc/config.gz ]; then
-        run sh -c "zcat /proc/config.gz > '${KSRC}/.config'" && ok "Recovered .config" || die "Could not recover .config"
-    else
-        die "No .config and no /proc/config.gz. Configure kernel sources first."
-    fi
+step "1. Check in-kernel Parallels modules (NOTHING is compiled here)"
+info "On Apple Silicon these drivers are upstream; we only confirm they exist."
+if lsmod | grep -qi prl; then
+    ok "Parallels modules already loaded:"
+    lsmod | grep -i prl
 else
-    ok ".config present"
-fi
-
-# modules_prepare: show progress, time it, and warn that first run is the slow one.
-step "1b. Preparing kernel source tree (modules_prepare)"
-info "First run builds host tools + generated headers; this can take a few minutes."
-info "You will see compiler lines stream below. Silence with NO new lines for"
-info "more than ~2-3 minutes would be the only real 'stuck' signal."
-JOBS="$(nproc 2>/dev/null || echo 1)"
-info "Using -j${JOBS}."
-# Stream live; do NOT swallow output. Use stdbuf if available for snappier streaming.
-if command -v stdbuf >/dev/null 2>&1; then
-    run stdbuf -oL -eL make -C "${KSRC}" -j"${JOBS}" modules_prepare
-else
-    run make -C "${KSRC}" -j"${JOBS}" modules_prepare
-fi
-if [ $? -ne 0 ]; then
-    warn "modules_prepare returned non-zero. Module build may still work; continuing."
-else
-    ok "Kernel source tree prepared."
-fi
-
-# ---- 2. mount the Tools CD --------------------------------------------------
-step "2. Locate / mount Parallels Tools CD"
-MNT="/mnt/cdrom"; mkdir -p "${MNT}"
-if mountpoint -q "${MNT}"; then
-    ok "Already mounted at ${MNT}"
-else
-    DEV=""
-    for d in /dev/cdrom /dev/sr0 /dev/sr1; do
-        [ -b "$d" ] && { DEV="$d"; break; }
+    warn "No prl_* modules currently loaded. Trying to load them..."
+    for m in prl_fs prl_fs_freeze prl_tg prl_eth; do
+        run modprobe "${m}" 2>/dev/null && ok "loaded ${m}" || warn "could not load ${m} (may be built-in, or not in this kernel)"
     done
-    [ -n "${DEV}" ] || die "No CD device. In Parallels: Actions -> Install Parallels Tools, then re-run."
-    info "Mounting ${DEV} ..."
-    run mount -o ro "${DEV}" "${MNT}" || die "mount failed. Try manually: mount ${DEV} ${MNT}"
-    ok "Mounted ${DEV} at ${MNT}"
+    if ! lsmod | grep -qi prl && ! zgrep -qi "PRL\|PARALLELS" /proc/config.gz 2>/dev/null; then
+        warn "Could not confirm modules. Shared folders / some features may not work"
+        warn "until the Parallels guest drivers are enabled in your kernel config."
+        warn "This does NOT block installing the userspace tools below."
+    fi
 fi
-info "CD contents:"
-run ls -la "${MNT}"
 
-# ---- 3. find Parallels' installer ------------------------------------------
-step "3. Find Parallels installer"
-PRL_INSTALL=""
-for cand in "${MNT}/install" "${MNT}/installer/install"; do
-    [ -f "$cand" ] && { PRL_INSTALL="$cand"; break; }
+step "2. Install userspace binaries"
+# Copy the ARM64 userspace tree into the system. Keep it self-contained under
+# /usr/lib/parallels-tools and symlink the binaries onto PATH.
+DEST="/usr/lib/parallels-tools"
+run mkdir -p "${DEST}"
+for sub in bin sbin lib; do
+    if [ -d "${SRC}/${sub}" ]; then
+        run cp -av "${SRC}/${sub}" "${DEST}/" || die "copy of ${sub} failed"
+    fi
 done
-[ -n "${PRL_INSTALL}" ] || { err "No 'install' script found on CD (listing above)."; die "Unexpected CD layout."; }
-ok "Installer: ${PRL_INSTALL}"
+ok "Copied userspace tree to ${DEST}"
 
-# ---- 4. run it --------------------------------------------------------------
-step "4. Run Parallels installer (compiles prl_fs / prl_tg / prl_eth)"
-info "Full installer output streams below. Module compilation is the slow part."
-echo "${c_dim}-----------------------------------------------------------------------${c_rst}"
-run "${PRL_INSTALL}" --install
-RC=$?
-echo "${c_dim}-----------------------------------------------------------------------${c_rst}"
+info "Symlinking key binaries onto PATH (/usr/local/bin)"
+mkdir -p /usr/local/bin
+for b in prlcc prlcp prldnd prl_fsd prlhosttime prl_showvmcfg prlshprint prlshprof prltimesync prltoolsd; do
+    if [ -x "${DEST}/bin/${b}" ]; then
+        run ln -sf "${DEST}/bin/${b}" "/usr/local/bin/${b}"
+    fi
+done
+for b in prl_nettool prl_snapshot; do
+    if [ -x "${DEST}/sbin/${b}" ]; then
+        run ln -sf "${DEST}/sbin/${b}" "/usr/local/sbin/${b}" 2>/dev/null || { mkdir -p /usr/local/sbin; ln -sf "${DEST}/sbin/${b}" "/usr/local/sbin/${b}"; }
+    fi
+done
+ok "Symlinks created"
+
+step "3. Install OpenRC service for prltoolsd"
+# Gentoo uses OpenRC. The disc's prltoolsd.service is systemd; we write a
+# small OpenRC init script instead so the daemon starts at boot.
+INIT="/etc/init.d/parallels-tools"
+cat > "${INIT}" <<'RC'
+#!/sbin/openrc-run
+description="Parallels Guest Tools daemon"
+command="/usr/lib/parallels-tools/bin/prltoolsd"
+command_args="-p /run/prltoolsd.pid"
+pidfile="/run/prltoolsd.pid"
+command_background="yes"
+
+depend() {
+    need localmount
+    after bootmisc
+}
+RC
+run chmod +x "${INIT}"
+ok "Wrote ${INIT}"
+run rc-update add parallels-tools default || warn "rc-update failed; add manually later"
+
+step "4. Start the daemon"
+run rc-service parallels-tools start || warn "Could not start prltoolsd; check: rc-service parallels-tools status"
 
 step "Result"
-if [ ${RC} -eq 0 ]; then
-    ok "Parallels installer reported success."
-    info "Reboot, then verify:  lsmod | grep prl"
-else
-    err "Installer exited ${RC}."
-    err "If it died during module compilation, run:  ./troubleshoot-parallels.sh"
-fi
-exit ${RC}
+ok "Userspace tools installed."
+info "Mouse/resolution/clipboard come from prltoolsd + prlcc once X is running."
+info "In your Cinnamon session you can also run:  prlcc &   (clipboard/dnd helper)"
+info "Verify daemon:  rc-service parallels-tools status"
+info "Verify modules: lsmod | grep prl"
